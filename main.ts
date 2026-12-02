@@ -39,6 +39,18 @@ const BANNED_CLICHE_PARTS: readonly string[] = [
   "undying",
 ] as const;
 
+const BANNED_FANTASY_SUFFIXES: readonly string[] = [
+  "slayer",
+  "breaker",
+  "eater",
+  "flayer",
+  "bringer",
+  "weaver",
+  "stalker",
+  "walker",
+  "mancer",
+] as const;
+
 interface RubricScores {
   readonly bossIdentity: number;
   readonly spokenEpicness: number;
@@ -53,9 +65,18 @@ interface BossCandidate {
   readonly scores: RubricScores;
 }
 
+interface PairwiseVerdict {
+  readonly share: number;
+  readonly decisiveCriterion: keyof RubricScores | "byteTieBreak" | "even";
+  readonly margin: number;
+}
+
 interface TournamentRow {
   readonly candidate: BossCandidate;
   readonly wins: number;
+  readonly matchWins: number;
+  readonly matchDraws: number;
+  readonly matchLosses: number;
   readonly games: number;
   readonly winRate: number;
   readonly byteLength: number;
@@ -236,6 +257,11 @@ function findBannedCliche(text: string): string | null {
         return cliche;
       }
     }
+    for (const suffix of BANNED_FANTASY_SUFFIXES) {
+      if (token.length >= suffix.length && token.endsWith(suffix)) {
+        return `-${suffix}`;
+      }
+    }
   }
   return null;
 }
@@ -253,6 +279,12 @@ function verifyCandidate(name: string): {
   }
   if (/[\r\n\t]/.test(name)) {
     throw new Error(`Entry must be a single clean line: ${JSON.stringify(name)}`);
+  }
+  if (/[\u0000-\u001f\u007f]/.test(name)) {
+    throw new Error(`Entry must not contain control characters: ${JSON.stringify(name)}`);
+  }
+  if (/[\u200b-\u200d\ufeff]/.test(name)) {
+    throw new Error(`Entry must not contain zero-width characters: ${JSON.stringify(name)}`);
   }
   if (/^["'`]|["'`]$/.test(name)) {
     throw new Error(`Entry must not be wrapped in quotes: ${JSON.stringify(name)}`);
@@ -302,18 +334,21 @@ function verifyCandidate(name: string): {
  * let the first decisive difference decide unless a later criterion differs by
  * much more (>= 2.5x), and map the gap onto margin 1..5 -> win share 0.6..1.0.
  */
-function judgeOrderedPair(a: BossCandidate, b: BossCandidate): number {
+function judgeOrderedPair(a: BossCandidate, b: BossCandidate): PairwiseVerdict {
   const diffs = CRITERIA_ORDER.map((key) => a.scores[key] - b.scores[key]);
   const threshold = 0.05;
 
   let chosenDiff = 0;
+  let chosenCriterion: keyof RubricScores | "byteTieBreak" | "even" = "even";
   for (let i = 0; i < diffs.length; i += 1) {
     const diff = diffs[i];
     if (Math.abs(diff) >= threshold) {
       chosenDiff = diff;
+      chosenCriterion = CRITERIA_ORDER[i];
       for (let j = i + 1; j < diffs.length; j += 1) {
         if (Math.abs(diffs[j]) >= Math.abs(chosenDiff) * 2.5) {
           chosenDiff = diffs[j];
+          chosenCriterion = CRITERIA_ORDER[j];
         }
       }
       break;
@@ -323,36 +358,72 @@ function judgeOrderedPair(a: BossCandidate, b: BossCandidate): number {
   if (Math.abs(chosenDiff) < threshold) {
     const byteDiff = Buffer.byteLength(b.name, "utf8") - Buffer.byteLength(a.name, "utf8");
     if (byteDiff === 0) {
-      return 0.5;
+      return { share: 0.5, decisiveCriterion: "even", margin: 0 };
     }
-    return byteDiff > 0 ? 0.6 : 0.4;
+    return {
+      share: byteDiff > 0 ? 0.6 : 0.4,
+      decisiveCriterion: "byteTieBreak",
+      margin: 1,
+    };
   }
 
   const margin = Math.min(5, Math.max(1, Math.round(Math.abs(chosenDiff) * 2.5)));
   const share = 0.5 + 0.1 * margin;
-  return chosenDiff > 0 ? share : 1 - share;
+  return {
+    share: chosenDiff > 0 ? share : 1 - share,
+    decisiveCriterion: chosenCriterion,
+    margin,
+  };
 }
 
-function judgeSymmetricMatch(a: BossCandidate, b: BossCandidate): number {
+function judgeSymmetricMatch(a: BossCandidate, b: BossCandidate): PairwiseVerdict {
   const forward = judgeOrderedPair(a, b);
-  const reverse = 1 - judgeOrderedPair(b, a);
-  return (forward + reverse) / 2;
+  const reverse = judgeOrderedPair(b, a);
+  if (Math.abs(forward.share + reverse.share - 1) > 1e-9) {
+    throw new Error(
+      `Pairwise symmetry violation for "${a.name}" vs "${b.name}": ${forward.share} + ${reverse.share}`,
+    );
+  }
+  return {
+    share: (forward.share + (1 - reverse.share)) / 2,
+    decisiveCriterion: forward.decisiveCriterion,
+    margin: forward.margin,
+  };
 }
 
 function runTournament(candidates: readonly BossCandidate[]): TournamentRow[] {
+  const seenNormalized = new Set<string>();
   const validated = candidates.map((candidate) => {
     const meta = verifyCandidate(candidate.name);
+    const normalized = splitWords(candidate.name).join(" ").toLowerCase();
+    if (seenNormalized.has(normalized)) {
+      throw new Error(`Duplicate candidate in shortlist: ${candidate.name}`);
+    }
+    seenNormalized.add(normalized);
     return { candidate, byteLength: meta.byteLength };
   });
 
   const scoreTotals = new Array<number>(validated.length).fill(0);
+  const matchWins = new Array<number>(validated.length).fill(0);
+  const matchDraws = new Array<number>(validated.length).fill(0);
+  const matchLosses = new Array<number>(validated.length).fill(0);
   const gamesPlayed = new Array<number>(validated.length).fill(0);
 
   for (let i = 0; i < validated.length; i += 1) {
     for (let j = i + 1; j < validated.length; j += 1) {
-      const shareI = judgeSymmetricMatch(validated[i].candidate, validated[j].candidate);
-      scoreTotals[i] += shareI;
-      scoreTotals[j] += 1 - shareI;
+      const match = judgeSymmetricMatch(validated[i].candidate, validated[j].candidate);
+      scoreTotals[i] += match.share;
+      scoreTotals[j] += 1 - match.share;
+      if (match.share > 0.5) {
+        matchWins[i] += 1;
+        matchLosses[j] += 1;
+      } else if (match.share < 0.5) {
+        matchLosses[i] += 1;
+        matchWins[j] += 1;
+      } else {
+        matchDraws[i] += 1;
+        matchDraws[j] += 1;
+      }
       gamesPlayed[i] += 1;
       gamesPlayed[j] += 1;
     }
@@ -361,6 +432,9 @@ function runTournament(candidates: readonly BossCandidate[]): TournamentRow[] {
   const rows: TournamentRow[] = validated.map((item, idx) => ({
     candidate: item.candidate,
     wins: scoreTotals[idx],
+    matchWins: matchWins[idx],
+    matchDraws: matchDraws[idx],
+    matchLosses: matchLosses[idx],
     games: gamesPlayed[idx],
     winRate: gamesPlayed[idx] > 0 ? scoreTotals[idx] / gamesPlayed[idx] : 0,
     byteLength: item.byteLength,
@@ -370,7 +444,7 @@ function runTournament(candidates: readonly BossCandidate[]): TournamentRow[] {
     if (right.winRate !== left.winRate) {
       return right.winRate - left.winRate;
     }
-    const h2h = judgeSymmetricMatch(left.candidate, right.candidate);
+    const h2h = judgeSymmetricMatch(left.candidate, right.candidate).share;
     if (h2h !== 0.5) {
       return h2h > 0.5 ? -1 : 1;
     }
@@ -379,6 +453,12 @@ function runTournament(candidates: readonly BossCandidate[]): TournamentRow[] {
     }
     return left.candidate.name.localeCompare(right.candidate.name);
   });
+
+  if (rows.length > 1 && rows[0].matchWins !== rows[0].games) {
+    throw new Error(
+      `Top candidate "${rows[0].candidate.name}" was not undefeated (${rows[0].matchWins}/${rows[0].games})`,
+    );
+  }
 
   return rows;
 }
@@ -389,15 +469,24 @@ function main(): void {
     throw new Error("Shortlist produced no valid candidates");
   }
 
-  const winner = standings[0].candidate.name;
+  const winnerRow = standings[0];
+  const winner = winnerRow.candidate.name;
   const winnerMeta = verifyCandidate(winner);
 
   if (process.argv.includes("--inspect")) {
     for (let idx = 0; idx < standings.length; idx += 1) {
       const row = standings[idx];
       const pct = (row.winRate * 100).toFixed(1).padStart(5, " ");
+      const record = `${row.matchWins}-${row.matchDraws}-${row.matchLosses}`;
       console.log(
-        `${String(idx + 1).padStart(2, " ")}. ${row.candidate.name.padEnd(22, " ")} winRate=${pct}%  bytes=${row.byteLength}`,
+        `${String(idx + 1).padStart(2, " ")}. ${row.candidate.name.padEnd(22, " ")} winRate=${pct}%  record=${record.padEnd(7, " ")} bytes=${row.byteLength}`,
+      );
+    }
+    console.log(`\nPairwise verification for "${winner}" vs top runners-up:`);
+    for (const opponent of standings.slice(1, 5)) {
+      const verdict = judgeSymmetricMatch(winnerRow.candidate, opponent.candidate);
+      console.log(
+        `  vs ${opponent.candidate.name.padEnd(20, " ")} share=${verdict.share.toFixed(2)}  margin=${verdict.margin}  criterion=${verdict.decisiveCriterion}`,
       );
     }
     console.log(
